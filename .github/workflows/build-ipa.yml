@@ -1,0 +1,68 @@
+name: Build OpenV380 IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-ipa.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install XcodeGen
+        run: |
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+
+      - name: Generate iOS project
+        working-directory: iOS
+        run: |
+          printf '// Unsigned CI build\n' > Signing.xcconfig
+          xcodegen generate
+
+      - name: Build unsigned iPhone app
+        working-directory: iOS
+        run: |
+          set -euo pipefail
+          xcodebuild -project OpenV380iOS.xcodeproj \
+            -scheme OpenV380iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/openv380-build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package and verify IPA
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/openv380-build/Build/Products/Release-iphoneos/OpenV380.app"
+          test -f "$app/Info.plist"
+          test -f "$app/OpenV380"
+          file "$app/OpenV380"
+          lipo -verify_arch arm64 "$app/OpenV380"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          ditto "$app" "$RUNNER_TEMP/ipa/Payload/OpenV380.app"
+          cd "$RUNNER_TEMP/ipa"
+          /usr/bin/zip -qry "$GITHUB_WORKSPACE/OpenV380.ipa" Payload
+          /usr/bin/unzip -tq "$GITHUB_WORKSPACE/OpenV380.ipa"
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenV380-unsigned-IPA
+          path: OpenV380.ipa
+          if-no-files-found: error
+          retention-days: 14
