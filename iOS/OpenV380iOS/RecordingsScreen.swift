@@ -54,15 +54,23 @@ struct RecordingsScreen: View {
         .preferredColorScheme(.dark)
         .navigationTitle(model.selectedCamera.map { "\($0.name) · Recordings" } ?? "Recordings")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { model.setMode(.recordings) }
+        .onAppear {
+            model.setMode(.recordings)
+            playback.renderer.view.resetZoom()
+        }
+        .onChange(of: model.selectedCamera?.id) { _, _ in
+            playback.renderer.view.resetZoom()
+            zoom = 1
+        }
         .onDisappear { model.setMode(.live) }
     }
 
     private var video: some View {
         ZStack {
             Color.black
-            // Fills the pane; the picture keeps its own aspect ratio (tall dual-lens frames use the height).
-            VideoSurface(renderer: playback.renderer, onZoom: { zoom = $0 })
+            // Recordings always show the complete encoded picture, including both
+            // lenses on a dual-lens camera. Lens selection is exclusive to live view.
+            VideoSurface(renderer: playback.renderer, onZoom: { zoom = $0 }, lens: .both)
             switch playback.state {
             case .loading(let message):
                 VStack(spacing: 8) { ProgressView().tint(.white); Text(message).font(.callout) }.foregroundStyle(.white)

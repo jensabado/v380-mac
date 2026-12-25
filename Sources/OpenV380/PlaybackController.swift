@@ -48,7 +48,7 @@ final class PlaybackController: ObservableObject {
         return f
     }()
 
-    let renderer = VideoRenderer()
+    let renderer = VideoRenderer(recordingPlayback: true)
     let audio = AudioPlayer()
     private(set) var config: CameraConfig?
     /// Added to downloaded file names when several cameras are set up, so their files don't collide.
@@ -412,7 +412,8 @@ final class PlaybackController: ObservableObject {
             do {
                 try authenticateWithRetry(s, gen: gen)
                 guard isCurrent(gen) else { break }
-                _ = try s.startPlayback(segment, from: resumeFrom)
+                let info = try s.startPlayback(segment, from: resumeFrom)
+                Diag.log("rec playback info \(info.width)x\(info.height) route=\(s.route?.rawValue ?? "unknown")")
             } catch {
                 s.stopPlayback()
                 guard isCurrent(gen) else { break }
@@ -461,7 +462,10 @@ final class PlaybackController: ObservableObject {
             }
             resumeFrom = max(segment.start, position)
             publish(gen) { $0.state = .loading("Reconnecting…") }
+            lock.lock()
+            guard gen == generation else { lock.unlock(); break }
             renderer.clear()
+            lock.unlock()
             Thread.sleep(forTimeInterval: 0.5)
         }
 
@@ -528,13 +532,21 @@ final class PlaybackController: ObservableObject {
                 }
             }
 
+            // A seek or a camera change can occur during the pacing sleep above.
+            // Do not feed a cancelled recording's frames into the new decoder.
+            guard isCurrent(gen) else { break }
+
             if frame.kind == .video {
+                lock.lock()
+                guard gen == generation else { lock.unlock(); break }
+                renderer.enqueue(frame.payload, isKeyFrame: frame.isKeyFrame)
+                lock.unlock()
+
                 if shown == 0 {
                     Diag.log("rec first frame ts=\(ts) key=\(frame.isKeyFrame)")
                     publish(gen) { $0.state = .playing }
                 }
                 shown += 1
-                renderer.enqueue(frame.payload, isKeyFrame: frame.isKeyFrame)
 
                 // Timestamps are the camera's wall clock in milliseconds.
                 let seconds = UInt32(clamping: ts / 1000)
@@ -554,7 +566,11 @@ final class PlaybackController: ObservableObject {
             if Date().timeIntervalSince(lastStats) > 10 {
                 lastStats = Date()
                 let q = queue.stats
-                Diag.log("rec playing \(Self.timeString(position)) shown=\(shown) buffered=\(q.frames) frames/\(q.megabytes)MB layer=\(renderer.statusDescription)")
+                let status = renderer.statusDescription
+                let summary = "rec playing \(Self.timeString(position)) packets=\(shown) buffered=\(q.frames) frames/\(q.megabytes)MB layer=\(status)"
+                publish(gen) { controller in
+                    Diag.log("\(summary) \(controller.renderer.attachmentDescription)")
+                }
             }
         }
         return shown

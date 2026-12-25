@@ -15,12 +15,33 @@ final class AnnexBConverter {
     private var format: CMVideoFormatDescription?
     private var parameterSets: [[UInt8]] = []
     private var waitingForKeyFrame = true
+    private let recordingPlayback: Bool
+    // Playback may deliver VPS, SPS and PPS in separate recorded packets, or start
+    // in the middle of a GOP. Don't guess the codec from an ordinary P-frame.
+    private var recordingH264Sets: [UInt8: [UInt8]] = [:]
+    private var recordingHEVCSets: [UInt8: [UInt8]] = [:]
+
+    init(recordingPlayback: Bool = false) {
+        self.recordingPlayback = recordingPlayback
+    }
 
     /// The decoded stream format (available after the first keyframe) — needed to set up an MP4 writer.
     var formatDescription: CMVideoFormatDescription? { format }
 
     func reset() {
         format = nil; parameterSets = []; waitingForKeyFrame = true
+        // A single playback renderer is shared by all cameras; their codecs can differ.
+        if recordingPlayback {
+            codec = nil
+            recordingH264Sets.removeAll()
+            recordingHEVCSets.removeAll()
+        }
+    }
+
+    /// After a transient display-layer failure, keep the valid format and wait for
+    /// the next random-access picture instead of losing the recording's parameter sets.
+    func waitForKeyFrame() {
+        waitingForKeyFrame = true
     }
 
     /// Splits an Annex-B bytestream into NAL units (without start codes).
@@ -54,15 +75,56 @@ final class AnnexBConverter {
         return nil
     }
 
+    /// Establish a playback format only from a complete, CoreMedia-validated set
+    /// of codec headers. This also handles headers arriving in separate packets.
+    private func prepareRecordingFormat(_ units: [ArraySlice<UInt8>]) {
+        for unit in units {
+            guard let first = unit.first, first & 0x80 == 0, unit.count >= 2 else { continue }
+            let h264Type = first & 0x1F
+            if codec != .hevc, first & 0x60 != 0, h264Type == 7 || h264Type == 8 {
+                recordingH264Sets[h264Type] = Array(unit)
+            }
+            let hevcType = (first >> 1) & 0x3F
+            // These parameter sets belong to the base layer and temporal ID zero.
+            // Requiring the two-byte HEVC header avoids treating H.264 P slices (0x41)
+            // as an HEVC VPS. The composite dual-lens picture is one encoded layer.
+            if codec != .h264, first & 1 == 0, unit[unit.startIndex + 1] == 1,
+               (32...34).contains(hevcType), unit.count >= 3 {
+                recordingHEVCSets[hevcType] = Array(unit)
+            }
+        }
+
+        let candidates: [(Codec, [[UInt8]])] = [
+            (.hevc, [32, 33, 34].compactMap { recordingHEVCSets[$0] }),
+            (.h264, [7, 8].compactMap { recordingH264Sets[$0] })
+        ]
+        for (candidate, sets) in candidates {
+            guard codec == nil || codec == candidate,
+                  sets.count == (candidate == .hevc ? 3 : 2),
+                  sets != parameterSets,
+                  let newFormat = makeFormat(candidate, sets) else { continue }
+            codec = candidate
+            format = newFormat
+            parameterSets = sets
+            waitingForKeyFrame = true
+            return
+        }
+    }
+
     /// `timing` is nil for live display (shown immediately); set it when writing to a file so the MP4 has a timeline.
     func sampleBuffer(from annexB: [UInt8], isKeyFrame: Bool, timing: CMSampleTimingInfo? = nil) -> CMSampleBuffer? {
         let units = Self.nalUnits(annexB)
-        if codec == nil { codec = Self.detectCodec(units) }
+        if recordingPlayback {
+            prepareRecordingFormat(units)
+        } else if codec == nil {
+            codec = Self.detectCodec(units)
+        }
         guard let codec else { return nil }
 
         var sets: [[UInt8]] = []
         var payload: [UInt8] = []
         var hasIDR = false
+        var hasPicture = false
         for u in units {
             guard let b = u.first else { continue }
             switch codec {
@@ -71,21 +133,25 @@ final class AnnexBConverter {
                 if t == 7 || t == 8 { sets.append(Array(u)); continue }
                 if t == 9 { continue }
                 if t == 5 { hasIDR = true }
+                if (1...5).contains(t) { hasPicture = true }
             case .hevc:
                 let t = (b >> 1) & 0x3F
                 if t == 32 || t == 33 || t == 34 { sets.append(Array(u)); continue }
                 if t == 35 { continue }
                 if (16...21).contains(t) { hasIDR = true }
+                if t <= 31 { hasPicture = true }
             }
             var len = UInt32(u.count).bigEndian
             withUnsafeBytes(of: &len) { payload.append(contentsOf: $0) }
             payload.append(contentsOf: u)
         }
 
-        if !sets.isEmpty && sets != parameterSets {
+        if !recordingPlayback, !sets.isEmpty && sets != parameterSets {
             if let f = makeFormat(codec, sets) { format = f; parameterSets = sets }
         }
-        guard let format, !payload.isEmpty else { return nil }
+        guard let format, !payload.isEmpty, !recordingPlayback || hasPicture else { return nil }
+        // Header-only packets are excluded above; preserve the camera's keyframe
+        // flag as well as recognizing IDR / IRAP pictures in the bitstream.
         let key = isKeyFrame || hasIDR
         if waitingForKeyFrame {
             guard key else { return nil }
@@ -296,8 +362,16 @@ final class VideoLayerView: NSView {
 /// Receives frames from any thread and shows them.
 final class VideoRenderer {
     let view = VideoLayerView()
-    private let converter = AnnexBConverter()
+    private let converter: AnnexBConverter
+    private let recordingPlayback: Bool
     private let queue = DispatchQueue(label: "camview.render")
+    private var recordingReceived = 0 // render queue only
+    private var recordingSubmitted = 0
+
+    init(recordingPlayback: Bool = false) {
+        self.recordingPlayback = recordingPlayback
+        self.converter = AnnexBConverter(recordingPlayback: recordingPlayback)
+    }
 
     var codecName: String? { converter.codec?.rawValue }
 
@@ -331,15 +405,44 @@ final class VideoRenderer {
         queue.async { [self] in
             let layer = view.displayLayer
             if layer.status == .failed {
-                layer.flush()
-                converter.reset()
+                if recordingPlayback {
+                    Diag.log("rec decoder layer failed: \(layer.error?.localizedDescription ?? "unknown"); waiting for keyframe")
+                    layer.flush()
+                    converter.waitForKeyFrame()
+                } else {
+                    layer.flush()
+                    converter.reset()
+                }
             }
-            guard let sample = converter.sampleBuffer(from: annexB, isKeyFrame: isKeyFrame) else { return }
+            if recordingPlayback {
+                recordingReceived += 1
+                if recordingReceived <= 3 {
+                    let types = AnnexBConverter.nalUnits(annexB).prefix(8).compactMap { $0.first }.map {
+                        String(format: "%02x", $0)
+                    }.joined(separator: ",")
+                    Diag.log("rec decoder packet \(recordingReceived) key=\(isKeyFrame) nalHeaders=\(types)")
+                }
+            }
+            guard let sample = converter.sampleBuffer(from: annexB, isKeyFrame: isKeyFrame) else {
+                if recordingPlayback, recordingReceived == 60, recordingSubmitted == 0 {
+                    Diag.log("rec decoder: no displayable sample after 60 video packets codec=\(converter.codec?.rawValue ?? "unknown") format=\(converter.formatDescription != nil)")
+                }
+                return
+            }
             layer.enqueue(sample)
+            if recordingPlayback {
+                recordingSubmitted += 1
+                if recordingSubmitted == 1 {
+                    Diag.log("rec decoder first sample submitted codec=\(converter.codec?.rawValue ?? "unknown")")
+                }
+            }
             if let fd = converter.formatDescription, fd !== reportedFormat {
                 reportedFormat = fd
                 let d = CMVideoFormatDescriptionGetDimensions(fd)
-                if d.width > 0, d.height > 0 { onDimensions?(CGSize(width: Int(d.width), height: Int(d.height))) }
+                if d.width > 0, d.height > 0 {
+                    if recordingPlayback { Diag.log("rec decoder format \(d.width)x\(d.height) \(converter.codec?.rawValue ?? "unknown")") }
+                    onDimensions?(CGSize(width: Int(d.width), height: Int(d.height)))
+                }
             }
         }
     }
@@ -348,6 +451,9 @@ final class VideoRenderer {
         queue.async { [self] in
             view.displayLayer.flushAndRemoveImage()
             converter.reset()
+            reportedFormat = nil
+            recordingReceived = 0
+            recordingSubmitted = 0
         }
     }
 }
