@@ -43,5 +43,12 @@ workflows:
           cd "$package_dir"
           /usr/bin/zip -qry "$CM_BUILD_DIR/OpenV380.ipa" Payload
           /usr/bin/unzip -tq "$CM_BUILD_DIR/OpenV380.ipa"
+      - name: Create ZIP for iPhone download
+        script: |
+          set -euo pipefail
+          cd "$CM_BUILD_DIR"
+          /usr/bin/zip -q OpenV380-download.zip OpenV380.ipa
+          /usr/bin/unzip -tq OpenV380-download.zip
     artifacts:
       - OpenV380.ipa
+      - OpenV380-download.zip
