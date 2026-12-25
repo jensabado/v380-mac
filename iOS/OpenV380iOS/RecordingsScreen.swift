@@ -21,6 +21,11 @@ struct IconButton: View {
 struct RecordingsScreen: View {
     @ObservedObject var model: AppModel
     @ObservedObject var playback: PlaybackController
+    @EnvironmentObject private var lock: AppLock
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("automaticRecordingThumbnails") private var automaticThumbnails = true
+    @State private var screenVisible = false
+    @State private var scrubTime: UInt32?
     @State private var zoom: CGFloat = 1
     /// The video pane's height, resizable with the handle under it (remembered).
     @AppStorage("recordingsVideoHeight") private var videoHeight: Double = 300
@@ -44,10 +49,10 @@ struct RecordingsScreen: View {
             transport
             DayNavigator(playback: playback)
                 .padding(.horizontal, 8).padding(.top, 6)
-            DayTimeline(playback: playback)
-                .frame(height: 34)
+            SmartPlaybackTimeline(playback: playback, previewTime: $scrubTime)
                 .padding(.horizontal, 12).padding(.vertical, 6)
-            SegmentList(playback: playback)
+            ThumbnailSegmentList(playback: playback, thumbnails: playback.thumbnails,
+                                 fetchAllowed: canFetchThumbnails)
         }
         }
         .background(Color.black)
@@ -55,14 +60,46 @@ struct RecordingsScreen: View {
         .navigationTitle(model.selectedCamera.map { "\($0.name) · Recordings" } ?? "Recordings")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            screenVisible = true
             model.setMode(.recordings)
             playback.renderer.view.resetZoom()
+            updateThumbnailAccess()
         }
         .onChange(of: model.selectedCamera?.id) { _, _ in
+            scrubTime = nil
             playback.renderer.view.resetZoom()
             zoom = 1
+            updateThumbnailAccess()
         }
-        .onDisappear { model.setMode(.live) }
+        .onChange(of: canFetchThumbnails) { _, _ in updateThumbnailAccess() }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { scrubTime = nil }
+            updateThumbnailAccess()
+        }
+        .onChange(of: lock.isLocked) { _, locked in
+            if locked { scrubTime = nil }
+            updateThumbnailAccess()
+        }
+        .onDisappear {
+            screenVisible = false
+            scrubTime = nil
+            playback.thumbnails.suspend()
+            model.setMode(.live)
+        }
+    }
+
+    private var canFetchThumbnails: Bool {
+        guard automaticThumbnails, screenVisible, scenePhase == .active,
+              !lock.isLocked, model.mode == .recordings, playback.listState == .idle else { return false }
+        switch playback.state {
+        case .idle, .ended, .failed: return true
+        default: return false // paused playback also holds a camera connection
+        }
+    }
+
+    private func updateThumbnailAccess() {
+        if canFetchThumbnails { playback.thumbnails.resume() }
+        else { playback.thumbnails.suspend() }
     }
 
     private var video: some View {
@@ -77,9 +114,11 @@ struct RecordingsScreen: View {
             case .failed(let message):
                 Label(message, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.white).multilineTextAlignment(.center).padding()
-            case .idle where playback.current == nil:
-                Text(playback.segments.isEmpty ? "No recording selected" : "Pick a recording below or tap the timeline")
-                    .font(.callout).foregroundStyle(.white.opacity(0.7))
+            case .idle:
+                Text(playback.current != nil ? "Playback stopped · press Play or choose a recording" :
+                     (playback.segments.isEmpty ? "No recording selected" : "Pick a recording below or tap the timeline"))
+                    .font(.callout).multilineTextAlignment(.center).foregroundStyle(.white.opacity(0.7))
+                    .padding(.horizontal, 12)
             default:
                 EmptyView()
             }
@@ -97,10 +136,13 @@ struct RecordingsScreen: View {
                 }
                 .padding(8)
             }
+            if let scrubTime {
+                RecordingScrubPreview(playback: playback, thumbnails: playback.thumbnails, time: scrubTime)
+            }
         }
     }
 
-    private func maxVideoHeight(in total: CGFloat) -> CGFloat { max(200, total - 230) }
+    private func maxVideoHeight(in total: CGFloat) -> CGFloat { max(160, total - 300) }
 
     private func clampedHeight(in total: CGFloat) -> CGFloat {
         min(max(CGFloat(videoHeight), 160), maxVideoHeight(in: total))
@@ -131,9 +173,18 @@ struct RecordingsScreen: View {
         HStack(spacing: 4) {
             IconButton(symbol: "gobackward.10", help: "Back 10 seconds") { playback.skip(-10) }
             IconButton(symbol: playback.state == .playing ? "pause.fill" : "play.fill", help: "Play or pause") {
-                if playback.current == nil, let first = playback.segments.first { playback.play(first) }
-                else { playback.togglePause() }
+                if playback.state == .idle, let current = playback.current {
+                    playback.play(current, from: playback.position)
+                } else if playback.current == nil, let first = playback.segments.first {
+                    playback.play(first)
+                } else {
+                    playback.togglePause()
+                }
             }
+            IconButton(symbol: "stop.fill", help: "Stop playback and browse previews") {
+                playback.stop()
+            }
+            .disabled(playback.state == .idle)
             IconButton(symbol: "goforward.10", help: "Forward 10 seconds") { playback.skip(10) }
             Text(playback.current == nil ? "--:--:--" : Self.clock.string(from: Date(timeIntervalSince1970: TimeInterval(playback.position))))
                 .font(.callout.monospacedDigit()).foregroundStyle(.white)

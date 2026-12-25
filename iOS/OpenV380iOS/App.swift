@@ -83,6 +83,8 @@ struct CameraSettingsList: View {
     @EnvironmentObject private var lock: AppLock
     @Environment(\.dismiss) private var dismiss
     @State private var removalError: String?
+    @AppStorage("automaticRecordingThumbnails") private var automaticThumbnails = true
+    @State private var confirmClearPreviews = false
 
     var body: some View {
         NavigationStack {
@@ -117,6 +119,12 @@ struct CameraSettingsList: View {
                     }
                 }
                 Section {
+                    Toggle("Automatic recording previews", isOn: $automaticThumbnails)
+                    Button("Clear recording previews", role: .destructive) { confirmClearPreviews = true }
+                } footer: {
+                    Text("Previews are small images cached on this iPhone. New previews load only while recordings are idle.")
+                }
+                Section {
                     NavigationLink { LogView() } label: { Label("Connection Log", systemImage: "doc.text.magnifyingglass") }
                     LabeledContent("Version", value: AppVersion.description)
                 }
@@ -129,6 +137,12 @@ struct CameraSettingsList: View {
                 Button("OK", role: .cancel) {}
             } message: {
                 Text(removalError ?? "")
+            }
+            .confirmationDialog("Clear cached recording previews?", isPresented: $confirmClearPreviews, titleVisibility: .visible) {
+                Button("Clear previews", role: .destructive) { model.playback.thumbnails.clearCache() }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("This removes only local preview images. Your camera's SD card recordings are unchanged.")
             }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { EditButton() }

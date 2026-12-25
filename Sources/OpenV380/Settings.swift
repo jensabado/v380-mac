@@ -81,8 +81,8 @@ enum SettingsStore {
         }
     }
 
-    /// OpenV380 never writes video to disk — recordings stream into memory. This only clears the
-    /// tiny system cache folder and the remembered connection hints (relay, login variant).
+    /// Recordings stream into memory. The app cache can contain small iOS recording previews.
+    /// Clear that cache folder and the remembered connection hints (relay, login variant).
     /// The camera login and preferences are kept. Returns roughly how many bytes were freed.
     @discardableResult
     static func clearCache() -> Int64 {
