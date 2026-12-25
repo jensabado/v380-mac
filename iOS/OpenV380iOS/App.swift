@@ -82,6 +82,7 @@ struct CameraSettingsList: View {
     @ObservedObject var model: AppModel
     @EnvironmentObject private var lock: AppLock
     @Environment(\.dismiss) private var dismiss
+    @State private var removalError: String?
 
     var body: some View {
         NavigationStack {
@@ -98,9 +99,10 @@ struct CameraSettingsList: View {
                             }
                         }
                     }
+                    .onDelete(perform: removeCameras)
                     .onMove { model.moveCameras(fromOffsets: $0, toOffset: $1) }
                 } footer: {
-                    Text("Drag to reorder (Edit). The order is used for the camera chips and the All grid.")
+                    Text("Swipe left or tap Edit to remove a camera. Drag to reorder in Edit. Removing a camera does not erase its SD card.")
                 }
                 Section {
                     NavigationLink {
@@ -120,10 +122,27 @@ struct CameraSettingsList: View {
                 }
             }
             .navigationTitle("Cameras")
+            .alert("Could not remove camera", isPresented: Binding(
+                get: { removalError != nil },
+                set: { if !$0 { removalError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(removalError ?? "")
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) { EditButton() }
                 ToolbarItem(placement: .topBarTrailing) { Button("Done") { dismiss() } }
             }
+        }
+    }
+
+    private func removeCameras(at offsets: IndexSet) {
+        let ids = offsets.map { model.cameras[$0].id }
+        do {
+            for id in ids { try model.remove(id) }
+        } catch {
+            removalError = error.localizedDescription
         }
     }
 }
@@ -133,12 +152,30 @@ struct CameraFormScreen: View {
     @ObservedObject var model: AppModel
     let camera: SavedCamera?
     @Environment(\.dismiss) private var dismiss
+    @State private var removalError: String?
 
     var body: some View {
         CameraForm(camera: camera, others: model.cameras.filter { $0.id != camera?.id }, isFirstRun: false,
                    onSave: { try model.save($0); dismiss() },
-                   onRemove: camera.map { cam in { try? model.remove(cam.id); dismiss() } })
+                   onRemove: camera.map { cam in
+                       {
+                           do {
+                               try model.remove(cam.id)
+                               dismiss()
+                           } catch {
+                               removalError = error.localizedDescription
+                           }
+                       }
+                   })
             .navigationTitle(camera?.name ?? "New Camera")
             .navigationBarTitleDisplayMode(.inline)
+            .alert("Could not remove camera", isPresented: Binding(
+                get: { removalError != nil },
+                set: { if !$0 { removalError = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(removalError ?? "")
+            }
     }
 }

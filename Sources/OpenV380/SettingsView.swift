@@ -230,7 +230,7 @@ struct CameraForm: View {
                 Section {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Connect your camera").font(.headline)
-                        Text("The details are stored in your Mac's Keychain. You can add more cameras later in Settings.")
+                        Text("The details are stored in your device's Keychain. You can add more cameras later in Settings.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                 }
@@ -287,6 +287,28 @@ struct CameraForm: View {
                 .font(.caption).foregroundStyle(.secondary)
             }
 
+#if os(iOS)
+            Section {
+                if testing { ProgressView().controlSize(.small) }
+                if let r = testResult {
+                    Label(r.message, systemImage: r.ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                        .foregroundStyle(r.ok ? .green : .red).font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Button("Test") { test() }.disabled(testing)
+                Button(camera == nil ? "Add" : "Save") { save() }
+                    .disabled(testing)
+                    .keyboardShortcut(.defaultAction)
+                if let camera, camera.config.kind == .v380, kind == .v380 {
+                    Button("Change Password…") { changingV380Password = true }.disabled(testing)
+                }
+            }
+            if onRemove != nil {
+                Section {
+                    Button("Remove Camera", role: .destructive) { confirmRemove = true }
+                }
+            }
+#else
             HStack {
                 if testing { ProgressView().controlSize(.small) }
                 if let r = testResult {
@@ -305,6 +327,7 @@ struct CameraForm: View {
                 Button(camera == nil ? "Add" : "Save") { save() }
                     .keyboardShortcut(.defaultAction)
             }
+#endif
         }
         .formStyle(.grouped)
         .sheet(isPresented: $changingV380Password) {
@@ -328,7 +351,7 @@ struct CameraForm: View {
         .confirmationDialog("Remove “\(camera?.name ?? "")”?", isPresented: $confirmRemove) {
             Button("Remove", role: .destructive) { onRemove?() }
         } message: {
-            Text("Its login is deleted from this Mac. Recordings stay on the camera's SD card.")
+            Text("Its login is deleted from this app. Recordings stay on the camera's SD card.")
         }
     }
 

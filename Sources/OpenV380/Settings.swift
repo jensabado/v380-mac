@@ -51,7 +51,7 @@ enum SettingsStore {
     }
 
     static func saveCameras(_ cameras: [SavedCamera]) throws {
-        guard !cameras.isEmpty else { deleteAll(); return }
+        guard !cameras.isEmpty else { try deleteAll(); return }
         let data = try JSONEncoder().encode(cameras)
         let update: [String: Any] = [kSecValueData as String: data]
         var status = SecItemUpdate(query(account) as CFDictionary, update as CFDictionary)
@@ -69,9 +69,16 @@ enum SettingsStore {
         }
     }
 
-    static func deleteAll() {
-        SecItemDelete(query(account) as CFDictionary)
-        SecItemDelete(query(legacyAccount) as CFDictionary)
+    static func deleteAll() throws {
+        // Delete the legacy entry first so it cannot be migrated back on a later launch.
+        for entry in [legacyAccount, account] {
+            let status = SecItemDelete(query(entry) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                let message = SecCopyErrorMessageString(status, nil) as String? ?? "error \(status)"
+                throw NSError(domain: "OpenV380", code: Int(status),
+                              userInfo: [NSLocalizedDescriptionKey: "Could not remove camera from Keychain: \(message)"])
+            }
+        }
     }
 
     /// OpenV380 never writes video to disk — recordings stream into memory. This only clears the
