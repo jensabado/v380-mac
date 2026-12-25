@@ -2,11 +2,19 @@ import AVFoundation
 import SwiftUI
 import UIKit
 
+/// The camera sends both lenses stacked in one encoded picture. Crop only at display time.
+enum LiveLens: String, Hashable {
+    case both = "Both"
+    case first = "Lens 1"
+    case second = "Lens 2"
+}
+
 /// iPhone counterpart of the Mac video view: an AVSampleBufferDisplayLayer (hardware decode) with digital zoom.
 /// Pinch to zoom (toward the fingers), drag to pan while zoomed, double-tap to reset.
 final class VideoLayerView: UIView, UIGestureRecognizerDelegate {
     let displayLayer = AVSampleBufferDisplayLayer()
 
+    private var lens: LiveLens = .both
     private var zoom: CGFloat = 1
     private var pan = CGPoint.zero
     private var pinchZoom: CGFloat = 1
@@ -43,8 +51,14 @@ final class VideoLayerView: UIView, UIGestureRecognizerDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         // Bounds and position, not frame: frame is distorted by the zoom transform.
-        displayLayer.bounds = CGRect(origin: .zero, size: bounds.size)
-        displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+        // A single lens is half of the composite frame. The containing view has the
+        // aspect ratio of that half; expand the layer to two lens heights and clip it.
+        // UIKit's y axis grows downward: move the full frame down to see its top half.
+        let cropped = lens != .both
+        let fullHeight = bounds.height * (cropped ? 2 : 1)
+        let offset: CGFloat = lens == .first ? bounds.height / 2 : (lens == .second ? -bounds.height / 2 : 0)
+        displayLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: fullHeight)
+        displayLayer.position = CGPoint(x: bounds.midX, y: bounds.midY + offset * zoom)
         displayLayer.setAffineTransform(CGAffineTransform(translationX: pan.x, y: pan.y).scaledBy(x: zoom, y: zoom))
         CATransaction.commit()
     }
@@ -73,6 +87,15 @@ final class VideoLayerView: UIView, UIGestureRecognizerDelegate {
 
     func resetZoom() { pan = .zero; setZoom(1) }
 
+    /// Restore fit on a lens change, retaining the same display layer and decoder.
+    func setLens(_ value: LiveLens) {
+        guard lens != value else { return }
+        lens = value
+        zoom = 1
+        pan = .zero
+        applyTransform()
+    }
+
     @objc private func pinched(_ g: UIPinchGestureRecognizer) {
         if g.state == .began { pinchZoom = zoom }
         setZoom(pinchZoom * g.scale, anchor: g.location(in: self))
@@ -99,11 +122,16 @@ final class VideoLayerView: UIView, UIGestureRecognizerDelegate {
 /// surface that appeared last owns it, and a surface being torn down never takes it back from another.
 final class VideoHostView: UIView {
     let content: VideoLayerView
+    private var lens: LiveLens
+    private var onZoom: ((CGFloat) -> Void)?
 
-    init(content: VideoLayerView) {
+    init(content: VideoLayerView, lens: LiveLens, onZoom: ((CGFloat) -> Void)?) {
         self.content = content
+        self.lens = lens
+        self.onZoom = onZoom
         super.init(frame: .zero)
         backgroundColor = .black
+        clipsToBounds = true
         attach()
     }
 
@@ -126,6 +154,21 @@ final class VideoHostView: UIView {
         content.frame = bounds
         content.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         addSubview(content)
+        applyPresentation()
+    }
+
+    func updatePresentation(lens: LiveLens, onZoom: ((CGFloat) -> Void)?) {
+        self.lens = lens
+        self.onZoom = onZoom
+        applyPresentation()
+    }
+
+    private func applyPresentation() {
+        // A disappearing SwiftUI host must never change the crop or zoom handler of
+        // the view that has already moved to a different screen.
+        guard content.superview === self else { return }
+        content.onZoomChange = onZoom
+        content.setLens(lens)
     }
 
     func detachIfOwner() {
@@ -136,14 +179,14 @@ final class VideoHostView: UIView {
 struct VideoSurface: UIViewRepresentable {
     let renderer: VideoRenderer
     var onZoom: ((CGFloat) -> Void)? = nil
+    var lens: LiveLens = .both
 
     func makeUIView(context: Context) -> VideoHostView {
-        renderer.view.onZoomChange = onZoom
-        return VideoHostView(content: renderer.view)
+        VideoHostView(content: renderer.view, lens: lens, onZoom: onZoom)
     }
 
     func updateUIView(_ view: VideoHostView, context: Context) {
-        view.content.onZoomChange = onZoom
+        view.updatePresentation(lens: lens, onZoom: onZoom)
     }
 
     static func dismantleUIView(_ view: VideoHostView, coordinator: ()) {
