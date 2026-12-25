@@ -191,17 +191,38 @@ final class LiveController: ObservableObject {
 
     private func run(_ config: CameraConfig, gen: Int) {
         var attempt = 0
+        // Test one stream variant at a time only after a V380 receives no usable video.
+        // Keep the successful variant for reconnects in this run; never change the saved camera settings.
+        let variants: [(hd: Bool, platform: Int)] = [
+            (config.hd, 10001), (!config.hd, 10001), (config.hd, 20001), (!config.hd, 20001)
+        ]
+        var variantIndex = 0
         while current(gen) {
-            let s = makeCameraSession(config)
-            s.log = { Diag.log("live \($0)") }
+            let variant = variants[variantIndex]
+            var requested = config
+            requested.hd = variant.hd
+            let s: CameraSession
+            if config.kind == .v380 {
+                s = V380Session(config: requested, relayPlatform: variant.platform)
+                Diag.log("live [\(config.addressLabel)] attempt quality=\(variant.hd ? "HD" : "SD") platform=\(variant.platform)")
+                if variantIndex != 0 {
+                    setState(.connecting("Trying \(variant.hd ? "HD" : "SD") on \(variant.platform == 20001 ? "multi-lens" : "standard") relay…"), gen: gen)
+                }
+            } else {
+                s = makeCameraSession(config)
+            }
+            s.log = { Diag.log("live [\(config.addressLabel)] \($0)") }
             lock.lock()
             guard gen == generation else { lock.unlock(); return }
             session = s
             lock.unlock()
 
+            var gotFirst = false
+            var authenticated = false
             do {
                 try s.authenticateAnywhere(shouldStop: { !self.current(gen) })
-                guard current(gen) else { break }
+                authenticated = true
+                guard current(gen) else { s.close(); break }
                 let route = s.route
                 DispatchQueue.main.async { if self.current(gen) { self.route = route } }
                 setState(.connecting("Starting video…"), gen: gen)
@@ -212,7 +233,7 @@ final class LiveController: ObservableObject {
                     // Only a hint until the decoder reports the real size (iCSee sends none); don't let a reconnect undo it.
                     if self.current(gen), self.videoSize == nil { self.videoSize = CGSize(width: info.width, height: info.height) }
                 }
-                var frames = 0, seconds = 0, window = Date(), gotFirst = false
+                var frames = 0, seconds = 0, window = Date()
                 try s.receiveFrames { [weak self] frame in
                     guard let self else { return }
                     guard frame.kind == .video else { self.audio.enqueue(frame); return }
@@ -220,6 +241,7 @@ final class LiveController: ObservableObject {
                     frames += 1
                     if !gotFirst {
                         gotFirst = true; attempt = 0
+                        Diag.log("live [\(config.addressLabel)] first video frame received")
                         self.setState(.live, gen: gen, detail: "\(info.width)×\(info.height)")
                     }
                     let now = Date()
@@ -230,7 +252,7 @@ final class LiveController: ObservableObject {
                         if seconds % 5 == 1 {
                             let layer = self.renderer.statusDescription
                             DispatchQueue.main.async {
-                                Diag.log("live \(info.width)x\(info.height)\(codec) fps=\(f) layer=\(layer) \(self.renderer.attachmentDescription)")
+                                Diag.log("live [\(config.addressLabel)] \(info.width)x\(info.height)\(codec) fps=\(f) layer=\(layer) \(self.renderer.attachmentDescription)")
                             }
                         }
                         DispatchQueue.main.async {
@@ -241,17 +263,23 @@ final class LiveController: ObservableObject {
                         }
                     }
                 }
-            } catch let error as V380Error where error.isCredentialError {
+            } catch let error as V380Error where error.isCredentialError && variantIndex == 0 {
                 // Only wrong username/password/device ID is worth stopping for; everything else can recover.
                 setState(.failed(error.description.capitalizedFirst), gen: gen)
+                s.close()
                 break
             } catch {
                 // Offline / 1002 / dropped stream: keep retrying so it reconnects on its own.
-                guard current(gen) else { break }
+                guard current(gen) else { s.close(); break }
                 DispatchQueue.main.async { if self.current(gen) { self.stopTalk() } }
                 attempt += 1
-                Diag.log("live connection error: \(error)")
-                setState(.connecting(Self.friendlyMessage(error, attempt: attempt, config: config)), gen: gen)
+                Diag.log("live [\(config.addressLabel)] connection error: \(error); authenticated=\(authenticated) firstVideo=\(gotFirst)")
+                if config.kind == .v380 && !gotFirst && (authenticated || variantIndex != 0) {
+                    variantIndex = (variantIndex + 1) % variants.count
+                    setState(.connecting("No video received — trying another stream…"), gen: gen)
+                } else {
+                    setState(.connecting(Self.friendlyMessage(error, attempt: attempt, config: config)), gen: gen)
+                }
             }
             s.close()
             guard current(gen) else { break }

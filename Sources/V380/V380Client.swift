@@ -148,6 +148,8 @@ public struct MediaFrame {
 /// Protocol details follow github.com/PyanSofyan/V380Decoder.
 public final class V380Session: CameraSession {
     public let config: CameraConfig
+    /// V380 dispatch category. A live retry may test the documented panoramic relay.
+    private let relayPlatform: Int
     /// Whether the live stream requested is HD (the SD stream can be swapped for HD, see `hdOnly`).
     private var streamIsHD = true
     /// Cameras whose SD stream turned out undecodable this run; they get HD instead.
@@ -184,8 +186,9 @@ public final class V380Session: CameraSession {
 
     public var log: (String) -> Void = { _ in }
 
-    public init(config: CameraConfig) {
+    public init(config: CameraConfig, relayPlatform: Int = 10001) {
         self.config = config
+        self.relayPlatform = relayPlatform
     }
 
     public func cancel() {
@@ -278,14 +281,16 @@ public final class V380Session: CameraSession {
     /// On success `relayIP` is set so later sockets reuse it. `shouldStop` bails out between attempts.
     public func authenticateAnywhere(shouldStop: () -> Bool = { false }) throws {
         var lastError: Error = SocketError.connectFailed("no relay reachable")
+        // Keep panoramic relay hints separate from the normal relay used by playback and other cameras.
+        let relayHint = relayPlatform == 10001 ? "v380.relay" : "v380.relay.\(relayPlatform)"
 
         func attempt(_ ip: String) throws -> Bool {
             if shouldStop() { return false }
             relayIP = ip
             do {
                 try authenticate()
-                rememberHint("v380.relay", ip)
-                log("[connect] using cloud relay \(ip)")
+                rememberHint(relayHint, ip)
+                log("[connect] using cloud relay \(ip) platform=\(relayPlatform)")
                 return true
             } catch let e as V380Error where e.isCredentialError {
                 throw e // wrong user/pass/device fails on every relay
@@ -296,13 +301,21 @@ public final class V380Session: CameraSession {
         }
 
         // Try the relay that worked last time first (avoids a dispatch round-trip).
-        let cached = hint("v380.relay")
+        let cached = hint(relayHint)
         if let cached, try attempt(cached) { return }
         // Then fresh relays from the dispatch server.
         if !shouldStop() {
-            let relays = (try? CloudDispatch.relayIPs(deviceId: config.deviceId)) ?? []
-            for ip in relays where ip != cached && !shouldStop() {
-                if try attempt(ip) { return }
+            do {
+                let relays = try CloudDispatch.relayIPs(deviceId: config.deviceId, platform: relayPlatform)
+                log("[connect] dispatch platform=\(relayPlatform) returned \(relays.count) candidate(s)")
+                for ip in relays where ip != cached && !shouldStop() {
+                    if try attempt(ip) { return }
+                }
+            } catch let error as V380Error where error.isCredentialError {
+                throw error
+            } catch {
+                log("[connect] dispatch platform=\(relayPlatform): \(error)")
+                lastError = error
             }
         }
         throw lastError
@@ -561,6 +574,7 @@ public final class V380Session: CameraSession {
         cmd.putU32(sessionId, at: 70)
         streamIsHD = config.hd || Self.isHDOnly(config.deviceId)
         cmd.putU32(streamIsHD ? 1 : 0, at: 74)
+        log("[stream] requesting \(streamIsHD ? "HD" : "SD") platform=\(relayPlatform)")
         cmd[78] = 20
         cmd.putU32(1, at: 79)
         try s.write(cmd)
@@ -574,6 +588,7 @@ public final class V380Session: CameraSession {
             throw V380Error.badResponse("stream login \(Array(resp.prefix(16)).hex)")
         }
         let result = Int32(bitPattern: resp.u32(4))
+        log("[stream] reply 401 result=\(result)")
         if result == -11 || result == -12 { throw V380Error.streamRefused(result) }
 
         // The actual frame size is re-derived from the H.26x stream, so defaults are fine here.
@@ -593,6 +608,7 @@ public final class V380Session: CameraSession {
         guard let s = socket else { throw SocketError.closed }
         let decrypt = deviceVersion > 30
         var loggedUndecodable = false, undecodable = 0
+        var loggedFirstPacket = false
         var header = [UInt8](repeating: 0, count: 12)
         var chunk = [UInt8](repeating: 0, count: 65536)
         var video: [UInt8] = [], videoTotal: UInt16 = 0
@@ -609,6 +625,10 @@ public final class V380Session: CameraSession {
             let total = header.u16(3), cur = header.u16(5), len = Int(header.u16(7))
             guard len > 0, len <= 20000, total > 0, cur < total else { continue }
             try s.readExact(into: &chunk, count: len, timeout: 10)
+            if !loggedFirstPacket {
+                loggedFirstPacket = true
+                log("[stream] first media fragment type=0x\(String(type, radix: 16)) bytes=\(len)")
+            }
 
             switch type {
             case 0x00, 0x01, 0x28, 0x29:
