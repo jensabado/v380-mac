@@ -1,0 +1,47 @@
+workflows:
+  openv380-unsigned:
+    name: Build OpenV380 unsigned IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: latest
+    scripts:
+      - name: Install XcodeGen
+        script: |
+          set -e
+          xcodebuild -version
+          command -v xcodegen >/dev/null || brew install xcodegen
+      - name: Generate Xcode project
+        script: |
+          set -e
+          cd iOS
+          printf '// Unsigned CI build\n' > Signing.xcconfig
+          xcodegen generate
+      - name: Compile unsigned iOS app
+        script: |
+          set -euo pipefail
+          cd iOS
+          xcodebuild -project OpenV380iOS.xcodeproj \
+            -scheme OpenV380iOS \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$CM_BUILD_DIR/build" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" \
+            build
+      - name: Package and verify IPA
+        script: |
+          set -euo pipefail
+          app="$CM_BUILD_DIR/build/Build/Products/Release-iphoneos/OpenV380.app"
+          test -f "$app/Info.plist"
+          test -f "$app/OpenV380"
+          lipo -verify_arch arm64 "$app/OpenV380"
+          package_dir="$(mktemp -d)"
+          mkdir -p "$package_dir/Payload"
+          ditto "$app" "$package_dir/Payload/OpenV380.app"
+          cd "$package_dir"
+          /usr/bin/zip -qry "$CM_BUILD_DIR/OpenV380.ipa" Payload
+          /usr/bin/unzip -tq "$CM_BUILD_DIR/OpenV380.ipa"
+    artifacts:
+      - OpenV380.ipa
