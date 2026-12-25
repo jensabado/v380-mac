@@ -180,7 +180,11 @@ struct CameraForm: View {
             }
             // Empty is allowed: a camera that never had a password is checked on Save (see prepareV380).
             config.deviceId = id
-            config.host = ""
+            let localIP = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard localIP.isEmpty || V380Session.isPrivateLANAddress(localIP) else {
+                return .failure("Enter a private local IPv4 address or leave it blank for automatic detection.")
+            }
+            config.host = localIP
             config.port = 8800
         case .icsee:
             // Accept "192.168.1.20", "192.168.1.20:34567" or a pasted URL.
@@ -261,6 +265,7 @@ struct CameraForm: View {
                 TextField("Name", text: $name, prompt: Text(camera?.name ?? defaultName))
                 if kind == .v380 {
                     TextField("Device ID", text: $deviceId, prompt: Text("From the V380 Pro app"))
+                    TextField("Local IP (optional)", text: $host, prompt: Text("Auto-detect"))
                 } else {
                     TextField("IP address", text: $host, prompt: Text("e.g. 192.168.1.50"))
                     TextField("Port", text: $port, prompt: Text(String(CameraConfig.defaultICSeePort)))
@@ -279,7 +284,7 @@ struct CameraForm: View {
             } footer: {
                 Group {
                     if kind == .v380 {
-                        Text("The Device ID is under the camera's name in V380 Pro. The password is the camera's own password, not your V380 account. OpenV380 connects through V380's cloud, so it works from anywhere. Saved in Keychain; only OpenV380 can read it without asking you.")
+                        Text("The Device ID is under the camera's name in V380 Pro. The password is the camera's own password, not your V380 account. OpenV380 tries V380's cloud and can fall back to direct Wi-Fi for live video and SD-card recordings. Leave Local IP blank for detection, or enter the camera's private IP. Saved in Keychain; only OpenV380 can read it without asking you.")
                     } else {
                         Text("Without Remote access, OpenV380 connects to iCSee cameras directly on your network. With it on, it connects through the iCSee cloud first (by the camera's serial number, read from the camera when you save) and falls back to your network if the cloud can't be reached. Remote video uses the SD stream and takes about 10 s to start. Find the IP address in iCSee → camera settings → network, or in your router; give the camera a fixed IP there. The username is usually “admin”; the password is the camera's own password, not your iCSee account. Saved in Keychain.")
                     }
@@ -399,6 +404,7 @@ struct CameraForm: View {
         kind = found.kind
         if found.kind == .v380 {
             if let id = found.deviceId { deviceId = String(id) }
+            host = found.host
         } else {
             host = found.host
             port = String(found.port)

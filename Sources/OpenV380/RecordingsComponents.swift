@@ -112,6 +112,27 @@ struct SegmentList: View {
             .scrollContentBackground(.hidden)
             .background(.ultraThinMaterial.opacity(0.9))
             .clipShape(RoundedRectangle(cornerRadius: 9))
+            .overlay {
+                if playback.segments.isEmpty {
+                    switch playback.listState {
+                    case .loading(let message):
+                        VStack(spacing: 8) { ProgressView(); Text(message).font(.callout) }
+                            .foregroundStyle(.white)
+                    case .failed(let message):
+                        VStack(spacing: 10) {
+                            Text(message).font(.callout).multilineTextAlignment(.center)
+                            Button("Retry") { playback.reloadList() }.buttonStyle(.borderedProminent)
+                        }
+                        .foregroundStyle(.white).padding(12)
+                    default:
+                        VStack(spacing: 8) {
+                            Text("No recordings found").font(.callout)
+                            Button("Refresh") { playback.reloadList() }.buttonStyle(.bordered)
+                        }
+                        .foregroundStyle(.white)
+                    }
+                }
+            }
             .padding(.leading, 10).padding(.bottom, 8)
             .onAppear { if let c = playback.current { proxy.scrollTo(c.id, anchor: .center) } }
         }

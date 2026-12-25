@@ -70,6 +70,7 @@ public final class V380TalkChannel: TalkChannel {
 extension V380Session {
     /// Opens the talk channel for the logged-in device. Call `authenticateAnywhere()` first.
     public func openTalk() throws -> TalkChannel {
+        guard !directLAN else { throw V380Error.badResponse("two-way talk is not available on the experimental LAN route yet") }
         let s = try TCPSocket(host: relayIP, port: config.port, timeout: 5)
         do {
             var cmd = [UInt8](repeating: 0, count: 256)

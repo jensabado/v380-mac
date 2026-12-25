@@ -14,6 +14,8 @@ public struct RecordingSegment: Identifiable, Hashable {
 
     /// iCSee only: the recording's file on the camera, which playback asks for by name.
     public var fileName: String? = nil
+    /// A segment found through the local V380 protocol should be played through that same route.
+    public var localV380: Bool = false
 
     public var kind: Kind? { Kind(rawValue: rawType) }
     public var duration: TimeInterval { TimeInterval(end >= start ? end - start : 0) }
@@ -28,20 +30,59 @@ extension V380Session {
 
     /// Lists recordings for one calendar day (camera local time). Call `authenticate()` first.
     public func listRecordings(year: Int, month: Int, day: Int) throws -> [RecordingSegment] {
-        let s = try TCPSocket(host: relayIP, port: config.port, timeout: 5)
+        if directLAN { return try readRecordingList(year: year, month: month, day: day) }
+        var cloudError: Error?
+        do {
+            let list = try readRecordingList(year: year, month: month, day: day)
+            if !list.isEmpty { return list }
+            log("[rec] cloud returned an empty list; trying LAN")
+        } catch {
+            cloudError = error
+            log("[rec] cloud search failed: \(error); trying LAN")
+        }
+        guard !isCancelled else { throw SocketError.closed }
+        let local = V380Session(config: config, directLAN: true)
+        local.log = log
+        defer { local.close() }
+        do {
+            try local.authenticateAnywhere(shouldStop: { self.isCancelled })
+            return try local.readRecordingList(year: year, month: month, day: day)
+        } catch {
+            log("[rec] LAN search failed: \(error)")
+            if let cloudError {
+                throw V380Error.badResponse("SD-card search failed: cloud: \(cloudError); LAN: \(error)")
+            }
+            return []
+        }
+    }
+
+    private func readRecordingList(year: Int, month: Int, day: Int) throws -> [RecordingSegment] {
+        let s = try TCPSocket(host: relayIP, port: endpointPort, timeout: 5)
         defer { s.close() }
 
         // Cloud relay layout (SDK getRecordSegmentFromMRServer): 256 bytes, phoneType 1012, routing domain.
-        var cmd = [UInt8](repeating: 0, count: 256)
+        // Native LAN search offsets are documented in smichea/v380-lan-protocol (CC BY 4.0).
+        // LAN replay/listing is experimental; retain the known working cloud format as the default.
+        var cmd = [UInt8](repeating: 0, count: directLAN ? 128 : 256)
         cmd.putU32(361, at: 0)
-        cmd.putU32(1012, at: 4)
-        cmd.putASCII(cloudHostname, at: 8, max: 50)
-        cmd.putU32(UInt32(config.port), at: 58)
-        cmd.putU32(config.deviceId, at: 62)
-        cmd.putU32(ticket, at: 66)
-        cmd[70] = 0 // channel
-        cmd[71] = 0 // all types
-        for (base, h, m, sec) in [(72, 0, 0, 0), (92, 23, 59, 59)] {
+        let ranges: [(Int, Int, Int, Int)]
+        if directLAN {
+            cmd.putU32(config.deviceId, at: 4)
+            cmd.putU32(ticket, at: 8)
+            cmd.putU32(1, at: 58)
+            ranges = [(14, 0, 0, 0), (34, 23, 59, 59)]
+        } else {
+            cmd.putU32(1012, at: 4)
+            cmd.putASCII(cloudHostname, at: 8, max: 50)
+            cmd.putU32(UInt32(config.port), at: 58)
+            cmd.putU32(config.deviceId, at: 62)
+            cmd.putU32(ticket, at: 66)
+            cmd[70] = 0 // channel
+            cmd[71] = 0 // all types
+            ranges = [(72, 0, 0, 0), (92, 23, 59, 59)]
+        }
+        log("[rec] searching route=\(directLAN ? "LAN" : "cloud") date=\(year)-\(month)-\(day)")
+        for (base, h, m, sec) in ranges {
             cmd.putU16(UInt16(year), at: base)
             cmd.putU16(UInt16(month), at: base + 2)
             cmd.putU16(UInt16(day), at: base + 4)
@@ -56,9 +97,11 @@ extension V380Session {
         // The relay sends 2000 keep-alives until the device answers; wait for the real reply.
         while head.u32(0) == 2000 { try s.readExact(into: &head, count: 32, timeout: 8) }
         let command = Int32(bitPattern: head.u32(0))
-        let result = Int32(bitPattern: head.u32(4))
-        log("[rec] search reply cmd=\(command) result=\(result) count=\(head.u16(8))")
-        guard command == 461 || result == 1 else {
+        let result = directLAN ? Int32(Int16(bitPattern: head.u16(4))) : Int32(bitPattern: head.u32(4))
+        log("[rec] search reply cmd=\(command) result=\(result) route=\(directLAN ? "LAN" : "cloud") count=\(head.u16(8))")
+        if directLAN && command == 461 && result == -1 { return [] }
+        let responseAccepted = directLAN ? (command == 461 && result == 1) : (command == 461 || result == 1)
+        guard responseAccepted else {
             throw V380Error.badResponse("recording search refused (\(command)/\(result))")
         }
         if result < 0 { throw V380Error.badResponse("recording search failed (\(result))") }
@@ -74,20 +117,20 @@ extension V380Session {
             do {
                 try s.readExact(into: &block, count: 512, timeout: 8)
             } catch SocketError.timeout where segments.isEmpty {
-                log("[rec] no list blocks before timeout")
-                break
+                log("[rec] no list blocks before timeout; not an empty SD card")
+                throw SocketError.timeout
             }
             let c = block.u32(0)
             if c == 460 { break }
             if c == 2000 { continue } // relay keep-alive while the device streams the list
             guard c == 462 else { continue }
             let flag = block.u16(4)
-            let n = min(Int(block.u16(6)), (512 - 8) / 13)
+            let n = max(0, min(Int(Int16(bitPattern: block.u16(6))), (512 - 8) / 13))
             for i in 0..<n {
                 let o = 8 + 13 * i
                 let id = block.u32(o)
                 guard Int32(bitPattern: id) > 0 else { continue }
-                segments.append(RecordingSegment(id: id, rawType: block[o + 4], start: block.u32(o + 5), end: block.u32(o + 9)))
+                segments.append(RecordingSegment(id: id, rawType: block[o + 4], start: block.u32(o + 5), end: block.u32(o + 9), localV380: directLAN))
             }
             if flag == 12 { break }
         }
@@ -98,7 +141,7 @@ extension V380Session {
 
     /// Starts sending `segment` from `time` (camera wall-clock seconds). Frames are read with `receivePlayback`.
     public func startPlayback(_ segment: RecordingSegment, from time: UInt32) throws -> PlaybackInfo {
-        let s = try TCPSocket(host: relayIP, port: config.port, timeout: 5)
+        let s = try TCPSocket(host: relayIP, port: endpointPort, timeout: 5)
         lock.lock(); socket = s; let wasCancelled = cancelled; lock.unlock()
         if wasCancelled { s.shutdown() }
 
@@ -110,15 +153,24 @@ extension V380Session {
         let clock = Self.wallClock(time)
 
         // Cloud routing (same shape as the 361/301 cloud variants): domain@8, port@58, then segment + clock.
-        var req = [UInt8](repeating: 0, count: 256)
+        var req = [UInt8](repeating: 0, count: directLAN ? 64 : 256)
         req.putU32(363, at: 0)
-        req.putU32(1012, at: 4)
-        req.putASCII(cloudHostname, at: 8, max: 50)
-        req.putU32(UInt32(config.port), at: 58)
-        req.putU32(config.deviceId, at: 62)
-        req.putU32(ticket, at: 66)
-        req.putU32(segment.id, at: 70)
-        Self.putClock(clock, into: &req, at: 74)
+        if directLAN {
+            req.putU32(config.deviceId, at: 4)
+            req.putU32(ticket, at: 8)
+            req.putU32(segment.id, at: 12)
+            Self.putClock(clock, into: &req, at: 16)
+            req[23] = segment.rawType
+        } else {
+            req.putU32(1012, at: 4)
+            req.putASCII(cloudHostname, at: 8, max: 50)
+            req.putU32(UInt32(config.port), at: 58)
+            req.putU32(config.deviceId, at: 62)
+            req.putU32(ticket, at: 66)
+            req.putU32(segment.id, at: 70)
+            Self.putClock(clock, into: &req, at: 74)
+        }
+        log("[rec] playback request route=\(directLAN ? "LAN" : "cloud") segment=\(segment.id)")
         try s.write(req)
 
         var resp = [UInt8](repeating: 0, count: 64)
@@ -153,6 +205,7 @@ extension V380Session {
         var pending: [UInt8] = []
         pending.reserveCapacity(1 << 20)
         var packetsSinceAck = 0
+        var gotVideo = false
 
         while !isCancelled {
             try s.readExact(into: &header, count: 8, timeout: 12)
@@ -170,11 +223,20 @@ extension V380Session {
                 lastPlaybackPacket = packet
                 pending.append(contentsOf: chunk[0..<size])
                 packetsSinceAck += 1
-                try drainFrames(&pending, onFrame)
+                try drainFrames(&pending) { frame in
+                    if frame.kind == .video && !gotVideo {
+                        gotVideo = true
+                        log("[rec] first recorded video frame received route=\(directLAN ? "LAN" : "cloud")")
+                    }
+                    onFrame(frame)
+                }
                 if packetsSinceAck >= 200 { try sendAck(s); packetsSinceAck = 0 }
             case 0x6F: // camera waits for an acknowledgement
                 try sendAck(s); packetsSinceAck = 0
             case 0xEF:
+                if directLAN && !gotVideo {
+                    throw V380Error.badResponse("LAN replay ended without a decodable video frame")
+                }
                 log("[rec] segment finished")
                 return
             case 0x1F:

@@ -193,8 +193,9 @@ final class LiveController: ObservableObject {
         var attempt = 0
         // Test one stream variant at a time only after a V380 receives no usable video.
         // Keep the successful variant for reconnects in this run; never change the saved camera settings.
-        let variants: [(hd: Bool, platform: Int)] = [
-            (config.hd, 10001), (!config.hd, 10001), (config.hd, 20001), (!config.hd, 20001)
+        let variants: [(hd: Bool, platform: Int, lan: Bool)] = [
+            (config.hd, 10001, false), (false, 10001, true), (true, 10001, true),
+            (!config.hd, 10001, false), (config.hd, 20001, false), (!config.hd, 20001, false)
         ]
         var variantIndex = 0
         while current(gen) {
@@ -203,10 +204,11 @@ final class LiveController: ObservableObject {
             requested.hd = variant.hd
             let s: CameraSession
             if config.kind == .v380 {
-                s = V380Session(config: requested, relayPlatform: variant.platform)
-                Diag.log("live [\(config.addressLabel)] attempt quality=\(variant.hd ? "HD" : "SD") platform=\(variant.platform)")
+                s = V380Session(config: requested, relayPlatform: variant.platform, directLAN: variant.lan)
+                let path = variant.lan ? "local Wi-Fi" : (variant.platform == 20001 ? "multi-lens relay" : "standard relay")
+                Diag.log("live [\(config.addressLabel)] attempt quality=\(variant.hd ? "HD" : "SD") route=\(path)")
                 if variantIndex != 0 {
-                    setState(.connecting("Trying \(variant.hd ? "HD" : "SD") on \(variant.platform == 20001 ? "multi-lens" : "standard") relay…"), gen: gen)
+                    setState(.connecting("Trying \(variant.hd ? "HD" : "SD") on \(path)…"), gen: gen)
                 }
             } else {
                 s = makeCameraSession(config)

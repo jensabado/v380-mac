@@ -66,9 +66,9 @@ extension CameraSession {
 }
 
 /// Creates the right session for the camera's protocol.
-public func makeCameraSession(_ config: CameraConfig) -> CameraSession {
+public func makeCameraSession(_ config: CameraConfig, recording: RecordingSegment? = nil) -> CameraSession {
     switch config.kind {
-    case .v380: return V380Session(config: config)
+    case .v380: return V380Session(config: config, directLAN: recording?.localV380 == true)
     case .icsee: return XMSession(config: config)
     }
 }

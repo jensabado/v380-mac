@@ -121,7 +121,8 @@ final class PlaybackController: ObservableObject {
             // The camera's Wi-Fi drops connections now and then; a couple of quick retries hide that.
             for attempt in 1...3 {
                 let s = makeCameraSession(config)
-                s.log = { Diag.log("rec \($0)") }
+                s.log = { Diag.log("rec [\(config.addressLabel)] \($0)") }
+                defer { s.close() }
                 do {
                     try s.authenticateAnywhere()
                     result = .success(try s.listRecordings(year: c.year!, month: c.month!, day: c.day!))
@@ -226,7 +227,7 @@ final class PlaybackController: ObservableObject {
         stop() // free the camera's connection slot for the export
 
         exportState = .running(0)
-        let exp = ClipExporter(config: config)
+        let exp = ClipExporter(config: config, recording: segment)
         exporter = exp
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             exp.export(segment, from: start, to: end, url: url,
@@ -309,7 +310,7 @@ final class PlaybackController: ObservableObject {
             let url = folder.appendingPathComponent(name)
             if FileManager.default.fileExists(atPath: url.path) { done += 1; continue } // resume-friendly
 
-            let exp = ClipExporter(config: config)
+            let exp = ClipExporter(config: config, recording: segment)
             bulkExporter = exp
             let label = PlaybackController.timeString(segment.start)
             setBulk(.running(done: done, total: total, label: label, fileProgress: 0))
@@ -399,8 +400,8 @@ final class PlaybackController: ObservableObject {
         var position = start
 
         while isCurrent(gen) {
-            let s = makeCameraSession(config)
-            s.log = { Diag.log("rec \($0)") }
+            let s = makeCameraSession(config, recording: segment)
+            s.log = { Diag.log("rec [\(config.addressLabel)] \($0)") }
             let queue = FrameQueue()
             lock.lock()
             guard gen == generation else { lock.unlock(); return }

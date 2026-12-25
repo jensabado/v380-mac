@@ -18,7 +18,9 @@ final class ClipExporter {
     private var heldKey = false
     private var heldPTS = CMTime.zero
 
-    init(config: CameraConfig) { session = makeCameraSession(config) }
+    init(config: CameraConfig, recording: RecordingSegment? = nil) {
+        session = makeCameraSession(config, recording: recording)
+    }
 
     func cancel() { cancelled = true; session.cancel() }
 

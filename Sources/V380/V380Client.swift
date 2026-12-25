@@ -150,6 +150,11 @@ public final class V380Session: CameraSession {
     public let config: CameraConfig
     /// V380 dispatch category. A live retry may test the documented panoramic relay.
     private let relayPlatform: Int
+    /// The LAN packet layouts differ from cloud relay packets. Only explicitly selected sessions use them.
+    let directLAN: Bool
+    private var lanPort: UInt16 = 8800
+    var endpointPort: UInt16 { directLAN ? lanPort : config.port }
+    private let controlWriteLock = NSLock()
     /// Whether the live stream requested is HD (the SD stream can be swapped for HD, see `hdOnly`).
     private var streamIsHD = true
     /// Cameras whose SD stream turned out undecodable this run; they get HD instead.
@@ -157,8 +162,7 @@ public final class V380Session: CameraSession {
     private static let hdOnlyLock = NSLock()
     private static func markHDOnly(_ id: UInt32) { hdOnlyLock.lock(); hdOnly.insert(id); hdOnlyLock.unlock() }
     private static func isHDOnly(_ id: UInt32) -> Bool { hdOnlyLock.lock(); defer { hdOnlyLock.unlock() }; return hdOnly.contains(id) }
-    /// V380 always goes through the V380 cloud relay.
-    public var route: ConnectionRoute? { .remote }
+    public var route: ConnectionRoute? { directLAN ? .local : .remote }
     var socket: TCPSocket?
     var ticket: UInt32 = 0
     var sessionId: UInt32 = 0
@@ -186,9 +190,20 @@ public final class V380Session: CameraSession {
 
     public var log: (String) -> Void = { _ in }
 
-    public init(config: CameraConfig, relayPlatform: Int = 10001) {
+    public init(config: CameraConfig, relayPlatform: Int = 10001, directLAN: Bool = false) {
         self.config = config
         self.relayPlatform = relayPlatform
+        self.directLAN = directLAN
+    }
+
+    /// An explicitly entered LAN endpoint must be a private/link-local IPv4 address.
+    public static func isPrivateLANAddress(_ address: String) -> Bool {
+        let parts = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return false }
+        let octets = parts.compactMap { UInt8($0) }
+        guard octets.count == 4 else { return false }
+        return octets[0] == 10 || (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31)
+            || (octets[0] == 192 && octets[1] == 168) || (octets[0] == 169 && octets[1] == 254)
     }
 
     public func cancel() {
@@ -229,14 +244,15 @@ public final class V380Session: CameraSession {
 
     /// Logs in, starting with the variant that worked last time.
     public func authenticate() throws {
-        let remembered = hint("v380.loginVariant")
+        let loginHint = directLAN ? "v380.loginVariant.lan" : "v380.loginVariant"
+        let remembered = hint(loginHint)
         var versions: [UInt8] = [31, 2]
         var usernames = UsernameChoice.allCases
-        var passwords = PasswordEncoding.allCases
+        var passwords: [PasswordEncoding] = directLAN ? [.pkcs7Twice, .zeroPadded48] : PasswordEncoding.allCases
         if let r = remembered {
             if r.hasPrefix("h2-") { versions.reverse() }
             if r.contains("-deviceId-") { usernames.reverse() }
-            if r.hasSuffix("pkcs7Twice") { passwords.reverse() }
+            if r.hasSuffix("-\(passwords[1].rawValue)") { passwords.reverse() }
         }
         // Nothing to vary if the user typed the device ID as the username.
         if config.username == String(config.deviceId) { usernames = [.entered] }
@@ -248,7 +264,7 @@ public final class V380Session: CameraSession {
                     let variant = LoginVariant(version: version, username: username, password: password)
                     do {
                         try authenticate(variant)
-                        if variant.key != remembered { rememberHint("v380.loginVariant", variant.key) }
+                        if variant.key != remembered { rememberHint(loginHint, variant.key) }
                         return
                     } catch V380Error.wrongUsername {
                         lastError = V380Error.wrongUsername
@@ -280,6 +296,26 @@ public final class V380Session: CameraSession {
     /// Logs in through a V380 cloud relay (the same path the phone uses off-LAN).
     /// On success `relayIP` is set so later sockets reuse it. `shouldStop` bails out between attempts.
     public func authenticateAnywhere(shouldStop: () -> Bool = { false }) throws {
+        if directLAN {
+            guard !shouldStop(), !isCancelled else { throw SocketError.closed }
+            let found = V380Discovery.find(seconds: 3).first {
+                $0.deviceId == config.deviceId && Self.isPrivateLANAddress($0.host)
+            }
+            guard !shouldStop(), !isCancelled else { throw SocketError.closed }
+            if let found {
+                relayIP = found.host
+                lanPort = found.port > 0 ? found.port : 8800
+            } else if Self.isPrivateLANAddress(config.host) {
+                relayIP = config.host
+                lanPort = 8800
+            } else {
+                throw SocketError.connectFailed("camera not found on Wi-Fi; set its local IP in Settings")
+            }
+            log("[connect] LAN candidate matched camera ID or configured IP: \(relayIP):\(lanPort)")
+            try authenticate()
+            log("[connect] direct LAN login successful")
+            return
+        }
         var lastError: Error = SocketError.connectFailed("no relay reachable")
         // Keep panoramic relay hints separate from the normal relay used by playback and other cameras.
         let relayHint = relayPlatform == 10001 ? "v380.relay" : "v380.relay.\(relayPlatform)"
@@ -322,7 +358,7 @@ public final class V380Session: CameraSession {
     }
 
     private func authenticate(_ variant: LoginVariant) throws {
-        let s = try TCPSocket(host: relayIP, port: config.port, timeout: 5)
+        let s = try TCPSocket(host: relayIP, port: endpointPort, timeout: 5)
         defer { s.close() }
 
         let username = variant.username == .deviceId ? String(config.deviceId) : config.username
@@ -332,12 +368,26 @@ public final class V380Session: CameraSession {
         cmd[8] = variant.version
         cmd.putU32(1, at: 9)
         cmd.putU32(config.deviceId, at: 13)
-        // Cloud relay: identify the target device by hostname/port so the relay can route to it.
-        cmd.putU32(1022, at: 4)
-        cmd.putASCII(cloudHostname, at: 17, max: 50)
-        cmd.putU32(UInt32(config.port), at: 67)
-        cmd.putASCII(username, at: 71, max: 32)
-        cmd.replaceSubrange(103..<(103 + pw.count), with: pw)
+        if directLAN {
+            // Documented native V380 LAN authentication, including device-version 32.
+            // Reference: https://github.com/smichea/v380-lan-protocol/blob/main/PROTOCOL.md (CC BY 4.0).
+            cmd.putU32(120, at: 4)
+            cmd.putU32(10, at: 9)
+            let formatter = DateFormatter()
+            formatter.locale = Locale(identifier: "en_US_POSIX")
+            formatter.timeZone = TimeZone(secondsFromGMT: 0)
+            formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+            cmd.putASCII(formatter.string(from: Date()), at: 17, max: 32)
+            cmd.putASCII(username, at: 49, max: 32)
+            cmd.replaceSubrange(81..<(81 + min(pw.count, 64)), with: pw.prefix(64))
+        } else {
+            // Cloud relay: identify the target device by hostname/port so the relay can route to it.
+            cmd.putU32(1022, at: 4)
+            cmd.putASCII(cloudHostname, at: 17, max: 50)
+            cmd.putU32(UInt32(config.port), at: 67)
+            cmd.putASCII(username, at: 71, max: 32)
+            cmd.replaceSubrange(103..<(103 + pw.count), with: pw)
+        }
         try s.write(cmd)
 
         var resp = try s.readSome(max: 512, timeout: 8)
@@ -560,29 +610,44 @@ public final class V380Session: CameraSession {
 
     /// Opens the media socket and starts the live stream. Call `authenticate()` first.
     public func startLive() throws -> StreamInfo {
-        let s = try TCPSocket(host: relayIP, port: config.port, timeout: 5)
+        let s = try TCPSocket(host: relayIP, port: endpointPort, timeout: 5)
         lock.lock(); socket = s; let wasCancelled = cancelled; lock.unlock()
         if wasCancelled { s.shutdown() }
 
         var cmd = [UInt8](repeating: 0, count: 256)
         cmd.putU32(301, at: 0)
-        cmd.putU32(1022, at: 4)
-        cmd.putASCII(cloudHostname, at: 8, max: 50)
-        cmd.putU32(UInt32(config.port), at: 58)
-        cmd.putU32(config.deviceId, at: 62)
-        cmd.putU32(ticket, at: 66)
-        cmd.putU32(sessionId, at: 70)
-        streamIsHD = config.hd || Self.isHDOnly(config.deviceId)
-        cmd.putU32(streamIsHD ? 1 : 0, at: 74)
-        log("[stream] requesting \(streamIsHD ? "HD" : "SD") platform=\(relayPlatform)")
-        cmd[78] = 20
-        cmd.putU32(1, at: 79)
+        streamIsHD = directLAN ? config.hd : (config.hd || Self.isHDOnly(config.deviceId))
+        if directLAN {
+            cmd.putU32(config.deviceId, at: 4)
+            cmd.putU16(deviceVersion >= 32 ? 21 : 20, at: 12)
+            cmd.putU32(ticket, at: 14)
+            cmd.putU32(4097, at: 22)
+            cmd.putU32(streamIsHD ? 1 : 0, at: 26)
+            cmd[30] = 1; cmd[31] = 1; cmd[32] = 1
+        } else {
+            cmd.putU32(1022, at: 4)
+            cmd.putASCII(cloudHostname, at: 8, max: 50)
+            cmd.putU32(UInt32(config.port), at: 58)
+            cmd.putU32(config.deviceId, at: 62)
+            cmd.putU32(ticket, at: 66)
+            cmd.putU32(sessionId, at: 70)
+            cmd.putU32(streamIsHD ? 1 : 0, at: 74)
+            cmd[78] = 20
+            cmd.putU32(1, at: 79)
+        }
+        log("[stream] requesting \(streamIsHD ? "HD" : "SD") route=\(directLAN ? "LAN" : "cloud") platform=\(relayPlatform)")
         try s.write(cmd)
 
-        var resp = try s.readSome(max: 412, timeout: 8)
-        // The reply can arrive split across TCP segments; collect the rest if it is still trickling in.
-        while resp.count < 26, (try? s.waitReadable(0.3)) == true {
-            resp += try s.readSome(max: 412 - resp.count, timeout: 0.3)
+        var resp: [UInt8]
+        if directLAN {
+            resp = [UInt8](repeating: 0, count: 32)
+            try s.readExact(into: &resp, count: 32, timeout: 8)
+        } else {
+            resp = try s.readSome(max: 412, timeout: 8)
+            // The reply can arrive split across TCP segments.
+            while resp.count < 26, (try? s.waitReadable(0.3)) == true {
+                resp += try s.readSome(max: 412 - resp.count, timeout: 0.3)
+            }
         }
         guard resp.count >= 8, resp.u32(0) == 401 else {
             throw V380Error.badResponse("stream login \(Array(resp.prefix(16)).hex)")
@@ -591,11 +656,20 @@ public final class V380Session: CameraSession {
         log("[stream] reply 401 result=\(result)")
         if result == -11 || result == -12 { throw V380Error.streamRefused(result) }
 
-        // The actual frame size is re-derived from the H.26x stream, so defaults are fine here.
-        let info = StreamInfo(width: 1280, height: 720, deviceVersion: deviceVersion, communicationVersion: 0)
+        if directLAN && result != 1001 { throw V380Error.streamRefused(result) }
+        communicationVersion = directLAN ? resp.u16(8) : 0
+        if directLAN && usesEncryptedMedia && ![UInt16(20), UInt16(21)].contains(communicationVersion) {
+            throw V380Error.badResponse("unsupported LAN communication version \(communicationVersion)")
+        }
+        // Cloud replies do not expose a meaningful size; LAN supplies the negotiated dimensions.
+        let width = directLAN ? Int(resp.u32(10)) : 1280
+        let height = directLAN ? Int(resp.u32(14)) : 720
+        let info = StreamInfo(width: (1...8192).contains(width) ? width : 1280,
+                              height: (1...8192).contains(height) ? height : 720,
+                              deviceVersion: deviceVersion, communicationVersion: communicationVersion)
         // Byte 23: audio sample bits (16 = IMA-ADPCM blocks on newer cameras, per github.com/gwabbey/v380-pro).
         streamAudioBits = resp.count > 23 ? resp[23] : 0
-        log("[stream] cloud login ok (\(resp.count)-byte reply, audio byte23=\(streamAudioBits), bytes20-27=\(Array(resp.dropFirst(20).prefix(8)).hex))")
+        log("[stream] \(directLAN ? "LAN" : "cloud") login ok (\(resp.count)-byte reply, version=\(communicationVersion), audio byte23=\(streamAudioBits))")
         var start = [UInt8](repeating: 0, count: 256)
         start.putU32(303, at: 0)
         start.putU16(0x3001, at: 4)
@@ -615,8 +689,16 @@ public final class V380Session: CameraSession {
         var audio: [UInt8] = [], audioTotal: UInt16 = 0
         var nextAudioFragment = -1
         video.reserveCapacity(512_000)
+        var lastKeepAlive = Date()
 
         while !isCancelled {
+            if directLAN && Date().timeIntervalSince(lastKeepAlive) >= 3 {
+                var alive = [UInt8](repeating: 0, count: 16)
+                alive.putU32(8449, at: 0)
+                alive.putU32(4097, at: 8)
+                sendControl(alive)
+                lastKeepAlive = Date()
+            }
             try s.readExact(into: &header, count: 1, timeout: 10)
             guard header[0] == 0x7F else { continue } // resync byte by byte
             try s.readExact(into: &header, offset: 1, count: 11, timeout: 10)
@@ -652,7 +734,7 @@ public final class V380Session: CameraSession {
                     // Seen on a V380 whose SD stream (frame types 0x28/0x29) uses a key we don't know while HD
                     // decodes fine: switch this camera to HD and let the caller reconnect.
                     if !streamIsHD && undecodable >= 15 {
-                        Self.markHDOnly(config.deviceId)
+                        if !directLAN { Self.markHDOnly(config.deviceId) }
                         log("[video] SD stream can't be decoded; using HD for this camera")
                         throw V380Error.badResponse("this camera's SD stream can't be decoded; reconnecting in HD")
                     }
@@ -671,8 +753,7 @@ public final class V380Session: CameraSession {
                 guard audio.count > 16 else { continue }
                 var payload = Array(audio[16...])
                 if decrypt {
-                    if communicationVersion == 21 { decryptPre2k(&payload) }
-                    else { aesECB(CCOperation(kCCDecrypt), key: mediaKey, data: &payload, offset: 0, count: payload.count / 16 * 16) }
+                    aesECB(CCOperation(kCCDecrypt), key: mediaKey, data: &payload, offset: 0, count: payload.count / 16 * 16)
                 }
                 onFrame(MediaFrame(kind: .audio, audioCodec: .alaw, isKeyFrame: false, timestamp: audio.u64(8),
                                    frameRate: audio.u16(6), payload: payload))
@@ -748,6 +829,7 @@ public final class V380Session: CameraSession {
     }
 
     private func sendControl(_ bytes: [UInt8]) {
+        controlWriteLock.lock(); defer { controlWriteLock.unlock() }
         lock.lock(); let s = socket; lock.unlock()
         try? s?.write(bytes)
     }
@@ -772,7 +854,7 @@ public final class V380Session: CameraSession {
     }
 
     private func decryptPre2k(_ d: inout [UInt8]) {
-        aesECB(CCOperation(kCCDecrypt), key: mediaKey, data: &d, offset: 0, count: d.count / 16 * 16)
+        aesECB(CCOperation(kCCDecrypt), key: mediaKey, data: &d, offset: 0, count: min(2048, d.count) / 16 * 16)
     }
 
     /// Index of an Annex-B start code (00 00 01 / 00 00 00 01) within the first 16 bytes.
