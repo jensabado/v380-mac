@@ -83,7 +83,7 @@ with the Mac app. It's meant for **personal installs from Xcode** (no App Store)
   while zoomed, double-tap for 2×, the LOCAL / REMOTE badge, mute, light, a hold-to-move PTZ pad,
   hold to talk, and HD / SD.
 - **All grid:** every camera at once (two columns in landscape); tap a tile to open it.
-- **Recordings:** day navigation, the 24-hour timeline, the recording list, playback with ±10 s and
+- **Recordings:** day navigation, a zoomable timeline, a grid of recording times and durations (no preview streaming), playback with ±10 s and
   1×–32× speed, and a video pane you can drag taller.
 - **Settings:** the same camera form as the Mac (Detect Cameras, iCSee remote access and password
   setup, V380 password change), reordering, and a **Connection Log** to see why a camera won't

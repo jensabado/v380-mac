@@ -23,8 +23,6 @@ struct RecordingsScreen: View {
     @ObservedObject var playback: PlaybackController
     @EnvironmentObject private var lock: AppLock
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("automaticRecordingThumbnails") private var automaticThumbnails = true
-    @State private var screenVisible = false
     @State private var scrubTime: UInt32?
     @State private var zoom: CGFloat = 1
     /// The video pane's height, resizable with the handle under it (remembered).
@@ -51,8 +49,7 @@ struct RecordingsScreen: View {
                 .padding(.horizontal, 8).padding(.top, 6)
             SmartPlaybackTimeline(playback: playback, previewTime: $scrubTime)
                 .padding(.horizontal, 12).padding(.vertical, 6)
-            ThumbnailSegmentList(playback: playback, thumbnails: playback.thumbnails,
-                                 fetchAllowed: canFetchThumbnails)
+            RecordingSegmentGrid(playback: playback)
         }
         }
         .background(Color.black)
@@ -60,46 +57,24 @@ struct RecordingsScreen: View {
         .navigationTitle(model.selectedCamera.map { "\($0.name) · Recordings" } ?? "Recordings")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
-            screenVisible = true
             model.setMode(.recordings)
             playback.renderer.view.resetZoom()
-            updateThumbnailAccess()
         }
         .onChange(of: model.selectedCamera?.id) { _, _ in
             scrubTime = nil
             playback.renderer.view.resetZoom()
             zoom = 1
-            updateThumbnailAccess()
         }
-        .onChange(of: canFetchThumbnails) { _, _ in updateThumbnailAccess() }
         .onChange(of: scenePhase) { _, phase in
             if phase != .active { scrubTime = nil }
-            updateThumbnailAccess()
         }
         .onChange(of: lock.isLocked) { _, locked in
             if locked { scrubTime = nil }
-            updateThumbnailAccess()
         }
         .onDisappear {
-            screenVisible = false
             scrubTime = nil
-            playback.thumbnails.suspend()
             model.setMode(.live)
         }
-    }
-
-    private var canFetchThumbnails: Bool {
-        guard automaticThumbnails, screenVisible, scenePhase == .active,
-              !lock.isLocked, model.mode == .recordings, playback.listState == .idle else { return false }
-        switch playback.state {
-        case .idle, .ended, .failed: return true
-        default: return false // paused playback also holds a camera connection
-        }
-    }
-
-    private func updateThumbnailAccess() {
-        if canFetchThumbnails { playback.thumbnails.resume() }
-        else { playback.thumbnails.suspend() }
     }
 
     private var video: some View {
@@ -137,7 +112,7 @@ struct RecordingsScreen: View {
                 .padding(8)
             }
             if let scrubTime {
-                RecordingScrubPreview(playback: playback, thumbnails: playback.thumbnails, time: scrubTime)
+                RecordingScrubPreview(playback: playback, time: scrubTime)
             }
         }
     }
@@ -181,7 +156,7 @@ struct RecordingsScreen: View {
                     playback.togglePause()
                 }
             }
-            IconButton(symbol: "stop.fill", help: "Stop playback and browse previews") {
+            IconButton(symbol: "stop.fill", help: "Stop playback") {
                 playback.stop()
             }
             .disabled(playback.state == .idle)

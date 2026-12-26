@@ -1,51 +1,29 @@
+import Foundation
 import SwiftUI
-import UIKit
 import V380
 
-/// Recording thumbnails are generated only for rows the user actually browses.
-struct ThumbnailSegmentList: View {
+/// Metadata-only cards: browsing the grid never opens another camera session.
+struct RecordingSegmentGrid: View {
     @ObservedObject var playback: PlaybackController
-    @ObservedObject var thumbnails: RecordingThumbnailStore
-    let fetchAllowed: Bool
+
+    private let columns = [GridItem(.adaptive(minimum: 106), spacing: 8, alignment: .top)]
 
     var body: some View {
         ScrollViewReader { proxy in
-            List(playback.segments.reversed()) { segment in
-                Button { playback.play(segment) } label: {
-                    HStack(spacing: 10) {
-                        RoundedRectangle(cornerRadius: 2).fill(SegmentColor.of(segment))
-                            .frame(width: 4, height: 44)
-                        RecordingThumbnail(image: thumbnails.image(config: playback.config, segment: segment))
-                            .frame(width: 104, height: 59)
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("\(PlaybackController.timeString(segment.start)) – \(PlaybackController.timeString(segment.end))")
-                                .font(.callout.monospacedDigit())
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                            Text(SegmentList.describe(segment))
-                                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(playback.segments.reversed()) { segment in
+                        Button { playback.play(segment) } label: {
+                            RecordingGridCard(segment: segment, selected: segment == playback.current)
                         }
-                        Spacer(minLength: 0)
-                    }
-                    .contentShape(Rectangle())
-                    .padding(.vertical, 3)
-                }
-                .buttonStyle(.plain)
-                .listRowBackground(segment == playback.current ? Color.accentColor.opacity(0.35) : Color.clear)
-                .id(segment.id)
-                .task(id: (RecordingThumbnailStore.key(config: playback.config, segment: segment) ?? "") + (fetchAllowed ? "-fetch" : "-cache")) {
-                    // The parent has a chance to update its playback permission first.
-                    await Task.yield()
-                    guard !Task.isCancelled else { return }
-                    await MainActor.run {
-                        thumbnails.request(config: playback.config, segment: segment, networkAllowed: fetchAllowed)
+                        .buttonStyle(.plain)
+                        .id(segment.id)
                     }
                 }
+                .padding(8)
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
-            .background(.ultraThinMaterial.opacity(0.9))
-            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(white: 0.075), in: RoundedRectangle(cornerRadius: 12))
             .overlay {
                 if playback.segments.isEmpty {
                     switch playback.listState {
@@ -67,42 +45,79 @@ struct ThumbnailSegmentList: View {
                     }
                 }
             }
-            .safeAreaInset(edge: .top, spacing: 0) {
-                if thumbnails.unavailable, fetchAllowed, !playback.segments.isEmpty {
-                    Label("Previews unavailable · refresh to retry", systemImage: "exclamationmark.circle")
-                        .font(.caption2).foregroundStyle(.secondary)
-                        .padding(.vertical, 5)
-                        .frame(maxWidth: .infinity)
-                        .background(Color(white: 0.1))
-                }
-            }
-            .padding(.horizontal, 10).padding(.bottom, 8)
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
             .onAppear { if let c = playback.current { proxy.scrollTo(c.id, anchor: .center) } }
         }
     }
 }
 
-struct RecordingThumbnail: View {
-    let image: UIImage?
+private struct RecordingGridCard: View {
+    let segment: RecordingSegment
+    let selected: Bool
+
+    private var kindLabel: String {
+        switch segment.kind {
+        case .alarm: return "Alarm"
+        case .motion: return "Motion"
+        case .normal: return "Normal"
+        default: return "Recording"
+        }
+    }
+
+    private var length: String {
+        let total = Int(segment.duration)
+        let hours = total / 3600
+        let minutes = (total / 60) % 60
+        let seconds = total % 60
+        if hours > 0 { return String(format: "%d:%02d:%02d", hours, minutes, seconds) }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack {
-                Color.black
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFit()
-                } else {
-                    Image(systemName: "film")
-                        .font(.title3)
-                        .foregroundStyle(.white.opacity(0.45))
-                }
+        let color = SegmentColor.of(segment)
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text(kindLabel)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(color)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                Spacer(minLength: 2)
+                Image(systemName: selected ? "checkmark.circle.fill" : "play.circle")
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(selected ? Color.accentColor : Color.white.opacity(0.65))
             }
-            .frame(width: geometry.size.width, height: geometry.size.height)
-            .clipShape(RoundedRectangle(cornerRadius: 7))
+            Text(PlaybackController.timeString(segment.start))
+                .font(.callout.weight(.semibold).monospacedDigit())
+                .foregroundStyle(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+            HStack(spacing: 3) {
+                Image(systemName: "clock")
+                    .font(.caption2)
+                Text(length).font(.caption.monospacedDigit())
+            }
+            .foregroundStyle(Color.white.opacity(0.65))
         }
-        .accessibilityLabel(image == nil ? "Preview not yet available" : "Recording preview")
+        .padding(9)
+        .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+        .background(
+            selected ? Color.accentColor.opacity(0.18) : Color(white: 0.13),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(selected ? Color.accentColor : Color.white.opacity(0.09),
+                              lineWidth: selected ? 1.5 : 1)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("\(kindLabel), \(PlaybackController.timeString(segment.start)) to \(PlaybackController.timeString(segment.end)), duration \(length)")
+        .accessibilityValue(selected ? "Selected" : "")
     }
 }
 
@@ -299,31 +314,26 @@ struct SmartPlaybackTimeline: View {
     }
 }
 
-/// An honest cached preview of the selected recording, not a claim that the still
-/// is the exact frame at the scrubbed timestamp. The source timestamp is shown separately.
+/// Metadata-only scrub hint. Dragging never requests video frames.
 struct RecordingScrubPreview: View {
     @ObservedObject var playback: PlaybackController
-    @ObservedObject var thumbnails: RecordingThumbnailStore
     let time: UInt32
 
     var body: some View {
         let current = playback.segments.first { time >= $0.start && time < $0.end }
         let next = current == nil ? playback.segments.first { $0.start > time } : nil
-        let segment = current ?? next
 
         VStack(spacing: 7) {
             Text(PlaybackController.timeString(time))
                 .font(.title3.monospacedDigit().weight(.semibold))
-            if let segment {
-                RecordingThumbnail(image: thumbnails.image(config: playback.config, segment: segment))
-                    .frame(width: 144, height: 81)
-                if current != nil {
-                    Text("Clip preview · starts \(PlaybackController.timeString(segment.start))")
-                        .font(.caption2)
-                } else {
-                    Text("No footage here · next \(PlaybackController.timeString(segment.start))")
-                        .font(.caption2)
-                }
+            if let current {
+                Text(SegmentList.describe(current))
+                    .font(.caption)
+                Text("Starts \(PlaybackController.timeString(current.start))")
+                    .font(.caption2)
+            } else if let next {
+                Text("No footage here · next \(PlaybackController.timeString(next.start))")
+                    .font(.caption2)
             } else {
                 Label("No recording at or after this time", systemImage: "clock")
                     .font(.caption)

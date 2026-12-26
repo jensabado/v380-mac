@@ -49,9 +49,6 @@ final class PlaybackController: ObservableObject {
     }()
 
     let renderer = VideoRenderer(recordingPlayback: true)
-    #if os(iOS)
-    let thumbnails = RecordingThumbnailStore()
-    #endif
     let audio = AudioPlayer()
     private(set) var config: CameraConfig?
     /// Added to downloaded file names when several cameras are set up, so their files don't collide.
@@ -114,9 +111,6 @@ final class PlaybackController: ObservableObject {
 
     func reloadList() {
         guard let config else { return }
-        #if os(iOS)
-        thumbnails.suspend(resetFailures: true)
-        #endif
         lock.lock(); listGeneration += 1; let gen = listGeneration; lock.unlock()
         let c = Calendar.current.dateComponents([.year, .month, .day], from: day)
         listState = .loading("Reading SD card…")
@@ -171,9 +165,6 @@ final class PlaybackController: ObservableObject {
 
     func play(_ segment: RecordingSegment, from time: UInt32? = nil) {
         guard let config else { return }
-        #if os(iOS)
-        thumbnails.suspend()
-        #endif
         stopThread()
         lock.lock(); generation += 1; let gen = generation; paused = false; lock.unlock()
         current = segment
@@ -220,9 +211,6 @@ final class PlaybackController: ObservableObject {
     }
 
     func stop() {
-        #if os(iOS)
-        thumbnails.suspend()
-        #endif
         stopThread()
         lock.lock(); generation += 1; lock.unlock()
         renderer.clear()

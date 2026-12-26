@@ -81,7 +81,7 @@ enum SettingsStore {
         }
     }
 
-    /// Recordings stream into memory. The app cache can contain small iOS recording previews.
+    /// Recordings stream into memory unless the user explicitly exports a clip.
     /// Clear that cache folder and the remembered connection hints (relay, login variant).
     /// The camera login and preferences are kept. Returns roughly how many bytes were freed.
     @discardableResult
